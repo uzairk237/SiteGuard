@@ -1,455 +1,449 @@
-import React, { useState } from 'react';
-import { Shield, Lock, AlertTriangle, CheckCircle, Zap, BarChart3, Mail } from 'lucide-react';
+// SiteGuard Backend API - Node.js + Express
+// This handles all security scanning via real APIs
 
-export default function SiteGuard() {
-  const [domain, setDomain] = useState('');
-  const [scanning, setScanning] = useState(false);
-  const [results, setResults] = useState(null);
-  const [email, setEmail] = useState('');
-  const [emailSubmitted, setEmailSubmitted] = useState(false);
+const express = require('express');
+const cors = require('cors');
+const axios = require('axios');
 
-  const calculateGrade = (issues) => {
-    const criticalCount = issues.filter(i => i.severity === 'critical').length;
-    const highCount = issues.filter(i => i.severity === 'high').length;
-    
-    if (criticalCount >= 3) return 'F';
-    if (criticalCount >= 2 || highCount >= 4) return 'D';
-    if (criticalCount >= 1 || highCount >= 2) return 'C';
-    if (highCount >= 1) return 'B';
-    return 'A';
-  };
+const app = express();
+const PORT = process.env.PORT || 3000;
 
-  const scanWebsite = async () => {
-    if (!domain) return;
+// Middleware
+app.use(cors());
+app.use(express.json());
+
+// ============================================
+// SECURITY SCANNING FUNCTIONS
+// ============================================
+
+// 1. SSL/TLS Check using SSL Labs API
+async function checkSSL(domain) {
+  try {
+    // Start the SSL Labs scan
+    const startScan = await axios.get(`https://api.ssllabs.com/api/v3/analyze`, {
+      params: {
+        host: domain,
+        startNew: 'on',
+        all: 'done'
+      }
+    });
+
+    // Poll for results (SSL Labs takes 30-60 seconds)
+    let attempts = 0;
+    const maxAttempts = 30;
     
-    setScanning(true);
-    setResults(null);
-    
-    // Clean domain
-    let cleanDomain = domain.replace(/^https?:\/\//, '').replace(/\/$/, '');
-    
-    try {
-      // Call your backend API
-      // REPLACE THIS URL with your actual Railway/Render deployment URL
-      const API_URL = 'http://localhost:3000'; // Change this after deployment!
+    while (attempts < maxAttempts) {
+      await new Promise(resolve => setTimeout(resolve, 3000)); // Wait 3 seconds
       
-      const response = await fetch(`${API_URL}/api/scan`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ domain: cleanDomain })
+      const result = await axios.get(`https://api.ssllabs.com/api/v3/analyze`, {
+        params: { host: domain, all: 'done' }
       });
       
-      if (!response.ok) {
-        throw new Error('Scan failed');
+      if (result.data.status === 'READY') {
+        const endpoint = result.data.endpoints[0];
+        return {
+          grade: endpoint.grade || 'Unknown',
+          hasSSL: true,
+          protocols: result.data.protocols || [],
+          hasTLS13: result.data.protocols?.some(p => p.name === 'TLS' && p.version === '1.3'),
+          hasTLS10: result.data.protocols?.some(p => p.name === 'TLS' && p.version === '1.0'),
+          certExpiry: endpoint.details?.cert?.notAfter ? new Date(endpoint.details.cert.notAfter) : null,
+          issues: []
+        };
       }
       
-      const data = await response.json();
-      
-      if (data.success) {
-        setResults({
-          domain: data.data.domain,
-          grade: data.data.overallGrade,
-          issues: data.data.findings,
-          scanDate: new Date(data.data.scanDate).toLocaleString(),
-          summary: data.data.summary
+      attempts++;
+    }
+    
+    throw new Error('SSL scan timeout');
+  } catch (error) {
+    console.error('SSL check error:', error.message);
+    return {
+      grade: 'F',
+      hasSSL: false,
+      error: error.message,
+      issues: ['Unable to verify SSL/TLS configuration']
+    };
+  }
+}
+
+// 2. Security Headers Check
+async function checkSecurityHeaders(domain) {
+  try {
+    const response = await axios.get(`https://${domain}`, {
+      timeout: 10000,
+      maxRedirects: 5,
+      validateStatus: () => true // Accept any status code
+    });
+    
+    const headers = response.headers;
+    const issues = [];
+    const present = [];
+    
+    // Check for security headers
+    const securityHeaders = {
+      'content-security-policy': 'Content-Security-Policy',
+      'x-frame-options': 'X-Frame-Options',
+      'x-content-type-options': 'X-Content-Type-Options',
+      'strict-transport-security': 'Strict-Transport-Security (HSTS)',
+      'referrer-policy': 'Referrer-Policy',
+      'permissions-policy': 'Permissions-Policy'
+    };
+    
+    for (const [key, name] of Object.entries(securityHeaders)) {
+      if (!headers[key]) {
+        issues.push({
+          header: name,
+          status: 'missing',
+          severity: key === 'content-security-policy' || key === 'x-frame-options' ? 'high' : 'medium'
         });
       } else {
-        throw new Error(data.error || 'Scan failed');
+        present.push(name);
       }
-    } catch (error) {
-      console.error('Scan error:', error);
-      alert('Failed to scan website. Please check the domain and try again.');
-    } finally {
-      setScanning(false);
     }
-  };
-
-  const handleEmailSubmit = async () => {
-    if (!email) return;
     
-    try {
-      const API_URL = 'http://localhost:3000'; // Change this after deployment!
+    // Calculate grade
+    const missingCount = issues.length;
+    let grade = 'A';
+    if (missingCount >= 5) grade = 'F';
+    else if (missingCount >= 4) grade = 'D';
+    else if (missingCount >= 3) grade = 'C';
+    else if (missingCount >= 2) grade = 'B';
+    
+    return {
+      grade,
+      present,
+      issues,
+      totalHeaders: Object.keys(securityHeaders).length,
+      missingCount
+    };
+  } catch (error) {
+    console.error('Headers check error:', error.message);
+    return {
+      grade: 'F',
+      issues: ['Unable to check security headers'],
+      error: error.message
+    };
+  }
+}
+
+// 3. HTTPS/Redirect Check
+async function checkHTTPS(domain) {
+  try {
+    const httpResponse = await axios.get(`http://${domain}`, {
+      timeout: 10000,
+      maxRedirects: 0,
+      validateStatus: () => true
+    });
+    
+    const httpsResponse = await axios.get(`https://${domain}`, {
+      timeout: 10000,
+      validateStatus: () => true
+    });
+    
+    return {
+      hasHTTPS: httpsResponse.status < 400,
+      redirectsToHTTPS: httpResponse.status >= 300 && httpResponse.status < 400,
+      httpAccessible: httpResponse.status < 400,
+      issues: []
+    };
+  } catch (error) {
+    return {
+      hasHTTPS: false,
+      redirectsToHTTPS: false,
+      error: error.message,
+      issues: ['Unable to verify HTTPS configuration']
+    };
+  }
+}
+
+// 4. Technology Detection (simplified version)
+async function detectTechnology(domain) {
+  try {
+    const response = await axios.get(`https://${domain}`, {
+      timeout: 10000,
+      maxRedirects: 5
+    });
+    
+    const html = response.data;
+    const headers = response.headers;
+    const detected = [];
+    
+    // WordPress detection
+    if (html.includes('wp-content') || html.includes('wp-includes')) {
+      detected.push('WordPress');
       
-      const response = await fetch(`${API_URL}/api/capture-email`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          email,
-          domain: results.domain,
-          scanResults: results
-        })
-      });
-      
-      if (!response.ok) {
-        throw new Error('Failed to send report');
+      // Try to detect version
+      const versionMatch = html.match(/wordpress\/([0-9.]+)/i);
+      if (versionMatch) {
+        detected.push(`WordPress ${versionMatch[1]}`);
       }
-      
-      setEmailSubmitted(true);
-    } catch (error) {
-      console.error('Email submission error:', error);
-      alert('Failed to send report. Please try again.');
+    }
+    
+    // Server detection
+    if (headers.server) {
+      detected.push(`Server: ${headers.server}`);
+    }
+    
+    // jQuery detection
+    if (html.includes('jquery')) {
+      const jqMatch = html.match(/jquery[/-]([0-9.]+)/i);
+      if (jqMatch) {
+        detected.push(`jQuery ${jqMatch[1]}`);
+      }
+    }
+    
+    return {
+      technologies: detected,
+      serverHeader: headers.server || 'Not disclosed'
+    };
+  } catch (error) {
+    console.error('Tech detection error:', error.message);
+    return {
+      technologies: [],
+      error: error.message
+    };
+  }
+}
+
+// ============================================
+// MAIN SCAN ORCHESTRATOR
+// ============================================
+
+async function performFullScan(domain) {
+  console.log(`Starting scan for: ${domain}`);
+  
+  // Clean domain
+  domain = domain.replace(/^https?:\/\//, '').replace(/\/$/, '').split('/')[0];
+  
+  // Run all checks in parallel for speed
+  const [sslData, headersData, httpsData, techData] = await Promise.all([
+    checkSSL(domain),
+    checkSecurityHeaders(domain),
+    checkHTTPS(domain),
+    detectTechnology(domain)
+  ]);
+  
+  // Compile all findings
+  const findings = [];
+  
+  // SSL/TLS Issues
+  if (sslData.grade && (sslData.grade === 'F' || sslData.grade === 'T')) {
+    findings.push({
+      title: 'Critical SSL/TLS Configuration Issues',
+      severity: 'critical',
+      category: 'ssl',
+      description: 'Your SSL/TLS configuration has serious security flaws',
+      impact: 'Customer data could be intercepted during transmission',
+      details: sslData.issues || ['SSL certificate or configuration is severely compromised']
+    });
+  }
+  
+  if (sslData.hasTLS10) {
+    findings.push({
+      title: 'Outdated TLS Protocol Enabled',
+      severity: 'high',
+      category: 'ssl',
+      description: 'TLS 1.0 is deprecated and vulnerable to attacks',
+      impact: 'Attackers can exploit weak encryption to steal data',
+      fix: 'Disable TLS 1.0 and 1.1, enable only TLS 1.2 and 1.3'
+    });
+  }
+  
+  if (!sslData.hasTLS13) {
+    findings.push({
+      title: 'Missing Modern TLS Protocol',
+      severity: 'medium',
+      category: 'ssl',
+      description: 'TLS 1.3 is not enabled on your server',
+      impact: 'Missing latest security improvements and performance benefits',
+      fix: 'Enable TLS 1.3 for better security and speed'
+    });
+  }
+  
+  // Security Headers Issues
+  headersData.issues.forEach(issue => {
+    findings.push({
+      title: `Missing Security Header: ${issue.header}`,
+      severity: issue.severity,
+      category: 'headers',
+      description: `The ${issue.header} header is not set`,
+      impact: getHeaderImpact(issue.header),
+      fix: getHeaderFix(issue.header)
+    });
+  });
+  
+  // HTTPS Issues
+  if (!httpsData.hasHTTPS) {
+    findings.push({
+      title: 'No HTTPS Available',
+      severity: 'critical',
+      category: 'https',
+      description: 'Your website does not support HTTPS',
+      impact: 'All data is transmitted in plain text and can be intercepted',
+      fix: 'Install an SSL certificate and enable HTTPS'
+    });
+  }
+  
+  if (httpsData.httpAccessible && !httpsData.redirectsToHTTPS) {
+    findings.push({
+      title: 'No HTTPS Redirect',
+      severity: 'high',
+      category: 'https',
+      description: 'HTTP traffic is not automatically redirected to HTTPS',
+      impact: 'Users may browse insecurely without realizing it',
+      fix: 'Configure automatic HTTPS redirect on your server'
+    });
+  }
+  
+  // Calculate overall grade
+  const criticalCount = findings.filter(f => f.severity === 'critical').length;
+  const highCount = findings.filter(f => f.severity === 'high').length;
+  const mediumCount = findings.filter(f => f.severity === 'medium').length;
+  
+  let overallGrade = 'A';
+  if (criticalCount >= 2) overallGrade = 'F';
+  else if (criticalCount >= 1 || highCount >= 4) overallGrade = 'D';
+  else if (highCount >= 2 || mediumCount >= 4) overallGrade = 'C';
+  else if (highCount >= 1 || mediumCount >= 2) overallGrade = 'B';
+  
+  return {
+    domain,
+    scanDate: new Date().toISOString(),
+    overallGrade,
+    summary: {
+      critical: criticalCount,
+      high: highCount,
+      medium: mediumCount,
+      low: findings.filter(f => f.severity === 'low').length
+    },
+    findings,
+    details: {
+      ssl: sslData,
+      headers: headersData,
+      https: httpsData,
+      technology: techData
     }
   };
+}
 
-  const getGradeColor = (grade) => {
-    const colors = {
-      'A': 'text-green-500',
-      'B': 'text-blue-500',
-      'C': 'text-yellow-500',
-      'D': 'text-orange-500',
-      'F': 'text-red-500'
-    };
-    return colors[grade] || 'text-gray-500';
+// Helper functions for better issue descriptions
+function getHeaderImpact(header) {
+  const impacts = {
+    'Content-Security-Policy': 'Vulnerable to XSS (cross-site scripting) attacks',
+    'X-Frame-Options': 'Vulnerable to clickjacking attacks',
+    'X-Content-Type-Options': 'Vulnerable to MIME-type sniffing attacks',
+    'Strict-Transport-Security (HSTS)': 'Vulnerable to man-in-the-middle attacks',
+    'Referrer-Policy': 'May leak sensitive information in URLs',
+    'Permissions-Policy': 'Excessive permissions for browser features'
   };
+  return impacts[header] || 'Reduced security posture';
+}
 
-  const getSeverityColor = (severity) => {
-    const colors = {
-      'critical': 'bg-red-100 text-red-800 border-red-300',
-      'high': 'bg-orange-100 text-orange-800 border-orange-300',
-      'medium': 'bg-yellow-100 text-yellow-800 border-yellow-300',
-      'low': 'bg-blue-100 text-blue-800 border-blue-300'
-    };
-    return colors[severity] || 'bg-gray-100 text-gray-800';
+function getHeaderFix(header) {
+  const fixes = {
+    'Content-Security-Policy': "Add CSP header: Content-Security-Policy: default-src 'self'",
+    'X-Frame-Options': "Add header: X-Frame-Options: SAMEORIGIN",
+    'X-Content-Type-Options': "Add header: X-Content-Type-Options: nosniff",
+    'Strict-Transport-Security (HSTS)': "Add header: Strict-Transport-Security: max-age=31536000",
+    'Referrer-Policy': "Add header: Referrer-Policy: strict-origin-when-cross-origin",
+    'Permissions-Policy': "Add header: Permissions-Policy: geolocation=(), microphone=(), camera=()"
   };
+  return fixes[header] || 'Configure this header on your web server';
+}
 
-  return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-900 to-slate-900">
-      {/* Header */}
-      <header className="border-b border-blue-800/30 bg-slate-900/50 backdrop-blur">
-        <div className="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Shield className="w-8 h-8 text-blue-400" />
-            <span className="text-2xl font-bold text-white">SiteGuard</span>
-          </div>
-          <nav className="flex gap-6 text-sm">
-            <a href="#features" className="text-blue-200 hover:text-white transition">Features</a>
-            <a href="#pricing" className="text-blue-200 hover:text-white transition">Pricing</a>
-            <button className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition">
-              Sign In
-            </button>
-          </nav>
-        </div>
-      </header>
+// ============================================
+// API ENDPOINTS
+// ============================================
 
-      {/* Hero Section */}
-      {!results && (
-        <div className="max-w-4xl mx-auto px-4 pt-20 pb-32 text-center">
-          <div className="inline-flex items-center gap-2 px-4 py-2 bg-blue-500/10 border border-blue-500/30 rounded-full text-blue-300 text-sm mb-8">
-            <Zap className="w-4 h-4" />
-            Free Security Scan - Get Results in 60 Seconds
-          </div>
-          
-          <h1 className="text-5xl md:text-6xl font-bold text-white mb-6 leading-tight">
-            Is Your Website<br />
-            <span className="text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-cyan-400">
-              Putting Customers at Risk?
-            </span>
-          </h1>
-          
-          <p className="text-xl text-blue-200 mb-12 max-w-2xl mx-auto">
-            Discover security vulnerabilities before hackers do. Get an instant security grade and detailed report.
-          </p>
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', message: 'SiteGuard API is running' });
+});
 
-          {/* Scan Input */}
-          <div className="max-w-2xl mx-auto">
-            <div className="flex flex-col sm:flex-row gap-3 mb-6">
-              <input
-                type="text"
-                value={domain}
-                onChange={(e) => setDomain(e.target.value)}
-                onKeyPress={(e) => e.key === 'Enter' && scanWebsite()}
-                placeholder="Enter your website (e.g., example.com)"
-                className="flex-1 px-6 py-4 bg-white/10 border border-blue-500/30 rounded-lg text-white placeholder-blue-300/50 focus:outline-none focus:border-blue-400 focus:bg-white/15 transition"
-                disabled={scanning}
-              />
-              <button
-                onClick={scanWebsite}
-                disabled={scanning || !domain}
-                className="px-8 py-4 bg-gradient-to-r from-blue-600 to-cyan-600 text-white font-semibold rounded-lg hover:from-blue-700 hover:to-cyan-700 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 whitespace-nowrap"
-              >
-                {scanning ? (
-                  <>
-                    <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    Scanning...
-                  </>
-                ) : (
-                  <>
-                    <Shield className="w-5 h-5" />
-                    Scan Now
-                  </>
-                )}
-              </button>
-            </div>
-            
-            <div className="flex items-center justify-center gap-4 text-sm text-blue-300">
-              <div className="flex items-center gap-2">
-                <CheckCircle className="w-4 h-4" />
-                No credit card required
-              </div>
-              <div className="flex items-center gap-2">
-                <CheckCircle className="w-4 h-4" />
-                Instant results
-              </div>
-              <div className="flex items-center gap-2">
-                <CheckCircle className="w-4 h-4" />
-                100% free
-              </div>
-            </div>
-          </div>
+// Quick scan endpoint (for free tool)
+app.post('/api/scan', async (req, res) => {
+  try {
+    const { domain } = req.body;
+    
+    if (!domain) {
+      return res.status(400).json({ error: 'Domain is required' });
+    }
+    
+    console.log(`Received scan request for: ${domain}`);
+    
+    const results = await performFullScan(domain);
+    
+    res.json({
+      success: true,
+      data: results
+    });
+    
+  } catch (error) {
+    console.error('Scan error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to scan website',
+      message: error.message
+    });
+  }
+});
 
-          {/* Trust Indicators */}
-          <div className="mt-16 pt-8 border-t border-blue-800/30">
-            <p className="text-blue-300/70 text-sm mb-4">Trusted by businesses worldwide</p>
-            <div className="flex justify-center items-center gap-12 opacity-50">
-              <div className="text-white font-semibold">E-commerce</div>
-              <div className="text-white font-semibold">SaaS</div>
-              <div className="text-white font-semibold">Healthcare</div>
-              <div className="text-white font-semibold">Finance</div>
-            </div>
-          </div>
-        </div>
-      )}
+// Email capture endpoint
+app.post('/api/capture-email', async (req, res) => {
+  try {
+    const { email, domain, scanResults } = req.body;
+    
+    if (!email || !domain) {
+      return res.status(400).json({ error: 'Email and domain are required' });
+    }
+    
+    console.log(`Email captured: ${email} for domain: ${domain}`);
+    
+    // TODO: Store in database (Airtable, Supabase, etc.)
+    // TODO: Send detailed report via email
+    // TODO: Add to email sequence
+    
+    res.json({
+      success: true,
+      message: 'Report sent to your email'
+    });
+    
+  } catch (error) {
+    console.error('Email capture error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to send report'
+    });
+  }
+});
 
-      {/* Results Section */}
-      {results && !emailSubmitted && (
-        <div className="max-w-4xl mx-auto px-4 py-20">
-          <div className="bg-slate-800/50 backdrop-blur border border-blue-500/30 rounded-2xl p-8 mb-8">
-            <div className="text-center mb-8">
-              <div className="inline-flex items-center gap-3 mb-4">
-                <Shield className="w-12 h-12 text-blue-400" />
-                <div>
-                  <h2 className="text-3xl font-bold text-white">Security Grade</h2>
-                  <p className="text-blue-300">{results.domain}</p>
-                </div>
-              </div>
-              
-              <div className={`text-8xl font-bold ${getGradeColor(results.grade)} mb-4`}>
-                {results.grade}
-              </div>
-              
-              <div className="flex items-center justify-center gap-6 text-sm">
-                <div className="flex items-center gap-2">
-                  <div className="w-3 h-3 bg-red-500 rounded-full" />
-                  <span className="text-gray-300">
-                    {results.issues.filter(i => i.severity === 'critical').length} Critical
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="w-3 h-3 bg-orange-500 rounded-full" />
-                  <span className="text-gray-300">
-                    {results.issues.filter(i => i.severity === 'high').length} High Risk
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="w-3 h-3 bg-yellow-500 rounded-full" />
-                  <span className="text-gray-300">
-                    {results.issues.filter(i => i.severity === 'medium').length} Medium
-                  </span>
-                </div>
-              </div>
-            </div>
+// Start server
+app.listen(PORT, () => {
+  console.log(`SiteGuard API running on port ${PORT}`);
+  console.log(`Health check: http://localhost:${PORT}/health`);
+});
 
-            {/* Top Issues Preview */}
-            <div className="space-y-3 mb-8">
-              <h3 className="text-xl font-semibold text-white mb-4 flex items-center gap-2">
-                <AlertTriangle className="w-5 h-5 text-orange-400" />
-                Top Issues Found
-              </h3>
-              
-              {results.issues.slice(0, 3).map((issue, idx) => (
-                <div key={idx} className="bg-slate-900/50 border border-slate-700 rounded-lg p-4">
-                  <div className="flex items-start gap-3">
-                    <AlertTriangle className={`w-5 h-5 flex-shrink-0 mt-0.5 ${
-                      issue.severity === 'critical' ? 'text-red-400' : 
-                      issue.severity === 'high' ? 'text-orange-400' : 'text-yellow-400'
-                    }`} />
-                    <div className="flex-1">
-                      <div className="flex items-center gap-2 mb-1">
-                        <h4 className="font-semibold text-white">{issue.title}</h4>
-                        <span className={`text-xs px-2 py-1 rounded-full border ${getSeverityColor(issue.severity)}`}>
-                          {issue.severity}
-                        </span>
-                      </div>
-                      <p className="text-sm text-gray-400 mb-2">{issue.description}</p>
-                      <p className="text-sm text-red-300 flex items-center gap-1">
-                        <Lock className="w-3 h-3" />
-                        Impact: {issue.impact}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
+// ============================================
+// DEPLOYMENT NOTES
+// ============================================
 
-            {/* Email Capture */}
-            <div className="bg-gradient-to-r from-blue-900/50 to-cyan-900/50 border border-blue-500/30 rounded-xl p-6 text-center">
-              <Mail className="w-12 h-12 text-blue-400 mx-auto mb-4" />
-              <h3 className="text-2xl font-bold text-white mb-2">Get Your Detailed Security Report</h3>
-              <p className="text-blue-200 mb-6">
-                We found {results.issues.length} total issues. Get the full breakdown with:
-              </p>
-              
-              <div className="grid grid-cols-2 gap-3 mb-6 text-sm text-left max-w-md mx-auto">
-                <div className="flex items-center gap-2 text-blue-200">
-                  <CheckCircle className="w-4 h-4 text-green-400" />
-                  Complete vulnerability list
-                </div>
-                <div className="flex items-center gap-2 text-blue-200">
-                  <CheckCircle className="w-4 h-4 text-green-400" />
-                  Step-by-step fix guides
-                </div>
-                <div className="flex items-center gap-2 text-blue-200">
-                  <CheckCircle className="w-4 h-4 text-green-400" />
-                  Priority recommendations
-                </div>
-                <div className="flex items-center gap-2 text-blue-200">
-                  <CheckCircle className="w-4 h-4 text-green-400" />
-                  Business impact analysis
-                </div>
-              </div>
-
-              <div className="flex gap-3 max-w-md mx-auto">
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  onKeyPress={(e) => e.key === 'Enter' && handleEmailSubmit()}
-                  placeholder="Enter your email"
-                  className="flex-1 px-4 py-3 bg-white/10 border border-blue-500/30 rounded-lg text-white placeholder-blue-300/50 focus:outline-none focus:border-blue-400"
-                />
-                <button
-                  onClick={handleEmailSubmit}
-                  className="px-6 py-3 bg-gradient-to-r from-blue-600 to-cyan-600 text-white font-semibold rounded-lg hover:from-blue-700 hover:to-cyan-700 transition whitespace-nowrap"
-                >
-                  Get Report
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="text-center">
-            <button
-              onClick={() => {
-                setResults(null);
-                setDomain('');
-              }}
-              className="text-blue-400 hover:text-blue-300 transition"
-            >
-              ← Scan another website
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Thank You Screen */}
-      {emailSubmitted && (
-        <div className="max-w-2xl mx-auto px-4 py-20 text-center">
-          <div className="bg-slate-800/50 backdrop-blur border border-green-500/30 rounded-2xl p-12">
-            <div className="w-20 h-20 bg-green-500/20 rounded-full flex items-center justify-center mx-auto mb-6">
-              <CheckCircle className="w-10 h-10 text-green-400" />
-            </div>
-            
-            <h2 className="text-3xl font-bold text-white mb-4">Report Sent!</h2>
-            <p className="text-blue-200 mb-8">
-              We've sent your detailed security report to <span className="font-semibold text-white">{email}</span>
-            </p>
-
-            <div className="bg-gradient-to-r from-blue-900/50 to-purple-900/50 border border-blue-500/30 rounded-xl p-6 mb-8">
-              <h3 className="text-xl font-bold text-white mb-3">Want 24/7 Protection?</h3>
-              <p className="text-blue-200 mb-4">
-                Don't wait for the next security issue. Get continuous monitoring, instant alerts, and automatic fix recommendations.
-              </p>
-              
-              <div className="flex items-center justify-center gap-8 mb-4 text-sm">
-                <div className="flex items-center gap-2 text-blue-200">
-                  <CheckCircle className="w-4 h-4 text-green-400" />
-                  Daily automated scans
-                </div>
-                <div className="flex items-center gap-2 text-blue-200">
-                  <CheckCircle className="w-4 h-4 text-green-400" />
-                  Real-time alerts
-                </div>
-                <div className="flex items-center gap-2 text-blue-200">
-                  <CheckCircle className="w-4 h-4 text-green-400" />
-                  Priority support
-                </div>
-              </div>
-
-              <div className="text-3xl font-bold text-white mb-2">
-                $97<span className="text-lg text-blue-300">/month</span>
-              </div>
-
-              <button className="w-full py-3 bg-gradient-to-r from-blue-600 to-cyan-600 text-white font-semibold rounded-lg hover:from-blue-700 hover:to-cyan-700 transition">
-                Start Monitoring Now
-              </button>
-            </div>
-
-            <button
-              onClick={() => {
-                setResults(null);
-                setDomain('');
-                setEmail('');
-                setEmailSubmitted(false);
-              }}
-              className="text-blue-400 hover:text-blue-300 transition"
-            >
-              ← Scan another website
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Features Section */}
-      {!results && (
-        <div id="features" className="max-w-6xl mx-auto px-4 py-20">
-          <h2 className="text-4xl font-bold text-white text-center mb-16">
-            Comprehensive Security Monitoring
-          </h2>
-          
-          <div className="grid md:grid-cols-3 gap-8">
-            <div className="bg-slate-800/50 backdrop-blur border border-blue-500/30 rounded-xl p-6">
-              <div className="w-12 h-12 bg-blue-500/20 rounded-lg flex items-center justify-center mb-4">
-                <Shield className="w-6 h-6 text-blue-400" />
-              </div>
-              <h3 className="text-xl font-bold text-white mb-3">Daily Security Scans</h3>
-              <p className="text-blue-200">
-                Automated daily scans check for new vulnerabilities, outdated software, and security misconfigurations.
-              </p>
-            </div>
-
-            <div className="bg-slate-800/50 backdrop-blur border border-blue-500/30 rounded-xl p-6">
-              <div className="w-12 h-12 bg-purple-500/20 rounded-lg flex items-center justify-center mb-4">
-                <AlertTriangle className="w-6 h-6 text-purple-400" />
-              </div>
-              <h3 className="text-xl font-bold text-white mb-3">Instant Alerts</h3>
-              <p className="text-blue-200">
-                Get notified immediately when critical issues are detected, so you can act before attackers do.
-              </p>
-            </div>
-
-            <div className="bg-slate-800/50 backdrop-blur border border-blue-500/30 rounded-xl p-6">
-              <div className="w-12 h-12 bg-cyan-500/20 rounded-lg flex items-center justify-center mb-4">
-                <BarChart3 className="w-6 h-6 text-cyan-400" />
-              </div>
-              <h3 className="text-xl font-bold text-white mb-3">Security Dashboard</h3>
-              <p className="text-blue-200">
-                Track your security score over time, monitor trends, and see your improvements at a glance.
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Footer */}
-      <footer className="border-t border-blue-800/30 bg-slate-900/50 backdrop-blur mt-20">
-        <div className="max-w-6xl mx-auto px-4 py-8 text-center text-blue-300/70 text-sm">
-          <p>© 2026 SiteGuard. Protecting websites, one scan at a time.</p>
-        </div>
-      </footer>
-    </div>
-  );
+/*
+DEPENDENCIES (package.json):
+{
+  "name": "siteguard-api",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "axios": "^1.6.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  }
 }
